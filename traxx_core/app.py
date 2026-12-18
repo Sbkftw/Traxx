@@ -8,11 +8,13 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from .persistence import file_lock
 from .downloading.direct import canonical_youtube_url, download_direct
 from .downloading.workflow import reconcile_rows
-from .batch import discover_playlists, launch_worker, set_worker_title
+from .batch import discover_playlists, WorkerPool
+from .events import emit, event_handler, has_handler, write_event
+from .progress import ProgressDisplay
 
 from .cli import print_banner, print_error, print_info, print_section, print_success, print_warning
 from .cli import set_verbose, print_debug
@@ -63,7 +65,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("playlist", nargs="?", help="Spotify playlist URL or ID. Overrides SPOTIFY_PLAYLIST_URL when provided.")
     parser.add_argument("--playlist-url", dest="playlist_url", default="", help="Spotify playlist URL or ID. Overrides SPOTIFY_PLAYLIST_URL when provided.")
     parser.add_argument("--no-download", action="store_true", help="Generate/merge CSV only.")
-    parser.add_argument("--all", action="store_true", help="Sync all output CSVs with a playlist_url, then open a download console per playlist. Default with no arguments.")
+    parser.add_argument("--all", action="store_true", help="Sync registered playlists and show all downloads in this terminal. Default with no input.")
+    parser.add_argument("--jobs", type=int, default=3, help="Maximum simultaneous playlist downloads (default: 3).")
+    parser.add_argument("--no-progress", action="store_true", help="Use plain logs instead of the live dashboard.")
     parser.add_argument("-v", "--verbose", action="store_true", help="Show technical diagnostics and full yt-dlp errors.")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--youtube-url", help="Download one YouTube video into downloads/youtube-direct without Spotify.")
@@ -76,7 +80,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cookies-from-browser", default=os.getenv("YTDLP_COOKIES_FROM_BROWSER", ""), help="Browser cookies source: edge/chrome/firefox.")
     parser.add_argument("--cookies", default=os.getenv("YTDLP_COOKIES_FILE", ""), help="Path to Netscape cookies file.")
     args = parser.parse_args()
-    args.all = args.all or len(sys.argv) == 1
+    args.all = args.all or not (args.playlist or args.playlist_url or args.csv or args.youtube_url or args.worker)
+    if args.jobs <= 0:
+        parser.error("--jobs must be a positive integer.")
     if args.all and (args.csv or args.playlist or args.playlist_url or args.youtube_url or args.worker):
         parser.error("--all cannot be combined with a single playlist, --csv or --youtube-url.")
     if args.worker and args.csv is None:
@@ -96,6 +102,16 @@ def parse_args() -> argparse.Namespace:
         if not args.csv.is_file():
             parser.error(f"CSV file not found: {args.csv}")
     return args
+
+
+@contextmanager
+def execution_progress(name: str, args: argparse.Namespace):
+    if has_handler():
+        yield
+    else:
+        with ProgressDisplay([("single", name)], no_progress=args.no_progress, verbose=args.verbose, dry_run=args.dry_run) as display:
+            with event_handler(display.callback("single")):
+                yield
 
 
 def run_download_stage(rows: list[dict[str, object]], csv_path: str, playlist_name: str, args: argparse.Namespace) -> None:
@@ -124,7 +140,8 @@ def run_download_stage(rows: list[dict[str, object]], csv_path: str, playlist_na
     )
     if args.reconcile:
         reconcile_rows(row_dicts, options)
-    download_tracks(rows=row_dicts, options=options)
+    with execution_progress(playlist_name, args):
+        download_tracks(rows=row_dicts, options=options)
 
 
 def download_from_csv(csv_path: Path, args: argparse.Namespace) -> None:
@@ -140,6 +157,8 @@ def download_from_csv(csv_path: Path, args: argparse.Namespace) -> None:
             raise ValueError("CSV contains rows with an incorrect number of columns.")
     if not rows:
         print_info("CSV contains no tracks to download.")
+        emit("download_started", pending=0, already_downloaded=0)
+        emit("download_finished", processed=0, downloaded=0, failed=0)
         return
     print_section("Download Stage")
     print_debug(f"Using CSV: {csv_path} ({len(rows)} track(s)).")
@@ -147,29 +166,30 @@ def download_from_csv(csv_path: Path, args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    if len(sys.argv) == 1 or "--all" in sys.argv[1:]:
+    load_dotenv()
+    args = parse_args()
+    if args.all:
         # A PATH launch may start outside the portable application's directory.
         home = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1]
         if not Path("output").is_dir() and (home / "output").is_dir():
             os.chdir(home)
-    load_dotenv()
-    args = parse_args()
+            load_dotenv()
+            args = parse_args()
     set_verbose(args.verbose)
-    print_banner()
     if args.worker:
-        set_worker_title(args.csv)
-        try:
-            execute(args)
-        except Exception as exc:
-            print_error(str(exc))
-        finally:
+        with event_handler(write_event):
             try:
-                input("\nFinished. Press Enter to close this playlist window.")
-            except EOFError:
-                pass
+                execute(args)
+            except Exception as exc:
+                print_error(str(exc))
+                raise SystemExit(1) from None
         return
+    print_banner()
     try:
         execute(args)
+    except KeyboardInterrupt:
+        print_info("Interrupted. Completed downloads remain saved in the CSVs.")
+        raise SystemExit(130) from None
     except Exception as exc:
         print_error(str(exc))
         raise SystemExit(1) from None
@@ -228,35 +248,42 @@ def run_all(args: argparse.Namespace) -> None:
     if not jobs:
         print_info("No registered playlists in output/. Sync a playlist once with --playlist-url to register it.")
         return
-    if os.name != "nt" and not args.no_download and not args.dry_run:
-        raise RuntimeError("Separate playlist consoles currently require Windows.")
     with ExitStack() as batch_locks:
         if not args.dry_run:
             batch_locks.enter_context(file_lock(Path("output/.all.lock")))
         credentials = load_spotify_credentials()
         session = get_user_access_token(credentials.client_id, credentials.client_secret, credentials.redirect_uri, credentials.scope)
-        launched = synced = failed = total_new = total_pending = 0
-        for job in jobs:
-            try:
-                with ExitStack() as locks:
-                    if not args.dry_run:
-                        locks.enter_context(file_lock(job.csv_path.parent / f".playlist-{sanitize_filename(job.playlist_id)}.lock"))
-                        locks.enter_context(file_lock(Path(str(job.csv_path) + ".lock")))
-                    name = run_diagnostics(job.playlist_id, session.access_token, credentials.scope, session.granted_scope)
-                    tracks = fetch_all_tracks(job.playlist_id, session.access_token)
-                    result = sync_playlist(tracks, name, job.playlist_id, args, csv_path=job.csv_path)
-                    pending = sum(bool(row.get("track_name")) and not parse_downloaded_value(row.get("downloaded")) for row in result.rows)
-                    total_new += result.added_count
-                    total_pending += pending
-                    print_success(f"{name}: new={result.added_count}, pending={pending}, total={len(result.rows)}")
-                    synced += 1
-                if not args.no_download:
-                    launch_worker(job, args)
-                    launched += 1
-            except Exception as exc:
-                failed += 1
-                print_error(f"{job.name}: {exc}")
-        print_info(f"Batch summary: synced={synced}/{len(jobs)}, new={total_new}, pending={total_pending}, consoles={launched}, failed={failed}. Download results appear in each playlist window.")
+        with ProgressDisplay([(str(job.csv_path), job.name) for job in jobs], no_progress=args.no_progress,
+                             verbose=args.verbose, dry_run=args.dry_run) as display, WorkerPool(args.jobs) as pool:
+            for job in jobs:
+                callback = display.callback(str(job.csv_path))
+                with event_handler(callback):
+                    try:
+                        emit("phase", phase="syncing")
+                        with ExitStack() as locks:
+                            if not args.dry_run:
+                                locks.enter_context(file_lock(job.csv_path.parent / f".playlist-{sanitize_filename(job.playlist_id)}.lock"))
+                                locks.enter_context(file_lock(Path(str(job.csv_path) + ".lock")))
+                            name = run_diagnostics(job.playlist_id, session.access_token, credentials.scope, session.granted_scope)
+                            emit("phase", phase="syncing", name=name)
+                            tracks = fetch_all_tracks(job.playlist_id, session.access_token)
+                            result = sync_playlist(tracks, name, job.playlist_id, args, csv_path=job.csv_path)
+                            pending = sum(bool(row.get("track_name")) and not parse_downloaded_value(row.get("downloaded")) for row in result.rows)
+                            skipped = sum(parse_downloaded_value(row.get("downloaded")) for row in result.rows)
+                            emit("synced", pending=pending, already_downloaded=skipped, new=result.added_count)
+                            print_success(f"{name}: new={result.added_count}, pending={pending}, total={len(result.rows)}")
+                        if args.no_download:
+                            emit("finished", phase="synced")
+                        elif args.dry_run:
+                            run_download_stage(result.rows, result.output_path, job.csv_path.stem, args)
+                        elif pending == 0 and not args.reconcile:
+                            emit("finished", phase="up_to_date")
+                        else:
+                            pool.submit(job, args, callback)
+                    except Exception as exc:
+                        print_error(str(exc))
+                        emit("finished", phase="failed")
+            pool.wait()
 
 
 def run(args: argparse.Namespace) -> None:
@@ -266,7 +293,8 @@ def run(args: argparse.Namespace) -> None:
         convert_audio = has_ffmpeg()
         if not convert_audio:
             print_warning("ffmpeg/ffprobe not found. Downloading the original audio format.")
-        download_direct(args.youtube_url, args, convert_audio)
+        with execution_progress("YouTube direct", args):
+            download_direct(args.youtube_url, args, convert_audio)
         return
     if args.csv is not None:
         download_from_csv(args.csv, args)

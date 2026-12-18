@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .events import emit, has_handler
+
 _verbose = False
 
 
@@ -17,7 +19,7 @@ def is_verbose() -> bool:
 def print_debug(message: str, *, enabled: bool | None = None) -> None:
     visible = _verbose if enabled is None else enabled
     if visible:
-        print(f"[DEBUG] {message}")
+        _print("debug", message)
 
 
 def summarize_error(output: str) -> str:
@@ -44,20 +46,27 @@ def print_banner() -> None:
 
 
 def print_section(title: str) -> None:
-    print(f"\n== {title} ==")
+    if not has_handler():
+        print(f"\n== {title} ==")
+
+
+def _print(level: str, message: str) -> None:
+    if not emit("log", level=level, message=message):
+        label = "OK" if level == "success" else level.upper()
+        print(f"[{label}] {message}", flush=True)
 
 
 def print_info(message: str) -> None:
-    print(f"[INFO] {message}")
+    _print("info", message)
 
 
 def print_success(message: str) -> None:
-    print(f"[OK] {message}")
+    _print("success", message)
 
 
 def print_warning(message: str) -> None:
-    print(f"[WARN] {message}")
+    _print("warning", message)
 
 
 def print_error(message: str) -> None:
-    print(f"[ERROR] {message}")
+    _print("error", message)

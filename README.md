@@ -57,33 +57,43 @@ traxx --dry-run --limit 3
 
 ### Daily DJ workflow: all your playlists
 
-Normal logs show playlist totals, pending tracks, progress, successes/failures,
-remaining tracks and elapsed time. Already-downloaded tracks are counted once,
-without a message per skipped track. Match scores, Spotify diagnostics and full
-yt-dlp error output are available with `--verbose` (or `-v`), including inside
-the individual playlist consoles:
+Traxx now keeps the entire run in **one terminal**. A live dashboard shows a row
+per playlist: sync/search/download status, a loader, a progress bar counting
+attempted pending tracks, successful downloads, failures, remaining tracks and
+the current title. Failed attempts advance the bar but stay pending; a session
+limit leaves the bar partially filled instead of claiming all tracks succeeded.
+Already-downloaded tracks remain silent.
+
+Failures and warnings appear below the dashboard, with full details saved under
+`.traxx/logs/`. `--verbose` (or `-v`) also records match scores and diagnostics.
+Redirected output and `--no-progress` use ordinary text logs without ANSI
+animation. Dry runs use plain previews and do not write logs or CSVs.
 
 ```powershell
 traxx --all --verbose
 traxx --csv "output/Deep House.csv" --verbose
+traxx --jobs 2                 # At most two playlist downloads at once
+traxx --no-progress            # Plain text logs
 ```
 
 Run `traxx` without arguments (or `traxx --all`). Traxx scans the CSVs directly
 inside `output/` for a `playlist_url` column containing a Spotify playlist URL.
-It authenticates once, synchronizes each registered CSV, and opens a separate
-Windows console for each playlist's pending downloads. The main console reports
-sync/launch results; each playlist console reports its own download results and
-stays open until you press Enter. One playlist's failure does not stop the rest.
+It authenticates once and synchronizes each registered CSV. Downloads run in
+isolated background processes (three at a time by default), with their events
+collected in the main terminal. No extra windows or Enter prompts are opened.
+One playlist's failure does not stop the rest. The final dashboard stays visible
+when the command finishes. Ctrl+C stops the workers and their child processes;
+completed downloads remain saved in the CSVs for the next run.
 
 Files stay under `downloads/<CSV stem>/`. Copy them into your DJ collection,
 then empty the download folders whenever you want: `downloaded=yes` remains the
 history and prevents repeat downloads. Pending failures are retried as usual.
 
 ```powershell
-traxx                         # All registered playlists, one console each
+traxx                         # All registered playlists in one dashboard
 traxx --all --limit 20         # Up to 20 successful downloads per playlist
 traxx --all --no-download      # Synchronize CSVs only
-traxx --all --dry-run          # Preview after querying Spotify; no writes/windows
+traxx --all --dry-run          # Preview after querying Spotify; no writes/downloads
 ```
 
 Single-playlist runs using `--playlist-url` automatically save `playlist_url`
@@ -92,13 +102,16 @@ are skipped, as are subfolders such as `output/backups/`. `spotify_url` links to
 individual tracks are not playlist registrations. Explicit `--csv` remains an
 offline download mode and does not synchronize Spotify.
 
-Batch consoles run independently with locks per CSV/download folder. A playlist
+Batch downloads run independently with locks per CSV/download folder. A playlist
 already being processed is reported as busy. Do not use `--reconcile` in the
 daily workflow after moving audio to your DJ collection.
 
 Paths normally use the current directory. For a no-argument/`--all` launch from
 elsewhere, Traxx falls back to the application's directory if it contains
-`output/`. This batch console workflow requires Windows.
+`output/`. Supplying an explicit playlist URL, `--csv`, or `--youtube-url` still
+selects only that input, using the same single-terminal progression display.
+With no input, options such as `--jobs`, `--limit`, and `--verbose` apply to all
+registered playlists.
 
 ### Download in batches
 

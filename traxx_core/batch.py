@@ -1,4 +1,4 @@
-"""Discover registered playlists and launch independent Windows consoles."""
+"""Discover playlists and supervise isolated workers without extra consoles."""
 
 from __future__ import annotations
 
@@ -7,12 +7,18 @@ import os
 import re
 import subprocess
 import sys
+import signal
+from concurrent.futures import ThreadPoolExecutor, wait
+from threading import RLock, Event
+from collections import deque
 from argparse import Namespace
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
-from .cli import print_info, print_warning, print_debug
+from .cli import print_warning, print_debug, summarize_error
+from .events import parse_event
+from .process_tree import WindowsJob
 
 
 @dataclass(frozen=True)
@@ -70,27 +76,120 @@ def worker_command(job: PlaylistJob, args: Namespace) -> list[str]:
         command.append("--reconcile")
     if args.verbose:
         command.append("--verbose")
+    if args.dry_run:
+        command.append("--dry-run")
     return command
 
 
-def launch_worker(job: PlaylistJob, args: Namespace) -> None:
-    command = worker_command(job, args)
-    if args.dry_run:
-        print_info(f"Would open console for {job.name}: {subprocess.list2cmdline(command)}")
-        return
-    if os.name != "nt":
-        raise RuntimeError("Separate playlist consoles currently require Windows. Use --no-download or a single playlist on this platform.")
-    subprocess.Popen(command, cwd=Path.cwd(), creationflags=subprocess.CREATE_NEW_CONSOLE)
+class WorkerPool:
+    """Threads only read pipes; yt-dlp and stdout redirection stay in processes."""
 
+    def __init__(self, jobs: int):
+        self.executor = ThreadPoolExecutor(max_workers=jobs, thread_name_prefix="traxx-worker")
+        self.processes = set()
+        self.trees = {}
+        self.futures = []
+        self.lock = RLock()
+        self.cancelled = Event()
 
-def set_worker_title(csv_path: Path) -> None:
-    if os.name == "nt":
-        import ctypes
-        name = csv_path.stem
+    def __enter__(self):
+        return self
+
+    def submit(self, job: PlaylistJob, args: Namespace, on_event):
+        future = self.executor.submit(self._run, job, args, on_event)
+        self.futures.append(future)
+        return future
+
+    def _run(self, job, args, on_event):
+        process = None
+        tree = None
+        returncode = 1
+        tail = deque(maxlen=8)
         try:
-            with csv_path.open(encoding="utf-8-sig", newline="") as stream:
-                row = next(csv.DictReader(stream), {})
-                name = row.get("playlist_name") or name
-        except (OSError, UnicodeError, csv.Error):
-            pass
-        ctypes.windll.kernel32.SetConsoleTitleW(f"Traxx - {name}")
+            env = os.environ.copy()
+            env.update(PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
+            options = dict(cwd=Path.cwd(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", env=env)
+            if os.name == "nt":
+                options["creationflags"] = subprocess.CREATE_NO_WINDOW
+            else:
+                options["start_new_session"] = True
+            with self.lock:
+                if self.cancelled.is_set():
+                    return 130
+                if os.name == "nt":
+                    tree = WindowsJob()
+                process = subprocess.Popen(worker_command(job, args), **options)
+                if tree is not None:
+                    tree.assign(process)
+                    self.trees[process] = tree
+                self.processes.add(process)
+            assert process.stdout is not None
+            for line in process.stdout:
+                event = parse_event(line)
+                if event is not None:
+                    on_event(event)
+                elif line.strip():
+                    tail.append(line.rstrip())
+                    on_event(dict(type="log", level="debug", message=line.rstrip()))
+            returncode = process.wait()
+            if returncode and not self.cancelled.is_set():
+                detail = f": {summarize_error(chr(10).join(tail))}" if tail else ""
+                on_event(dict(type="log", level="error", message=f"Download worker stopped (exit {returncode}){detail}."))
+            return returncode
+        except Exception as exc:
+            on_event(dict(type="log", level="error", message=f"Download worker failed: {exc}"))
+            return returncode
+        finally:
+            if process is not None:
+                if process.poll() is None:
+                    self._terminate(process)
+                if process.stdout:
+                    process.stdout.close()
+                with self.lock:
+                    self.processes.discard(process)
+                    self.trees.pop(process, None)
+            if tree is not None:
+                tree.close()
+            on_event(dict(type="worker_finished", returncode=returncode, cancelled=self.cancelled.is_set()))
+
+    def wait(self):
+        pending = set(self.futures)
+        while pending:
+            _, pending = wait(pending, timeout=0.1)
+            # A crashed worker may leave a child holding its stdout pipe open.
+            with self.lock:
+                for process, tree in list(self.trees.items()):
+                    if process.poll() is not None:
+                        tree.close()
+        return [future.result() for future in self.futures]
+
+    def _terminate(self, process):
+        if os.name == "nt":
+            with self.lock:
+                tree = self.trees.get(process)
+            if tree is not None:
+                tree.close()
+            elif process.poll() is None:
+                process.kill()
+        else:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if exc_type is not None:
+                self.cancelled.set()
+                with self.lock:
+                    processes = list(self.processes)
+                for process in processes:
+                    self._terminate(process)
+        finally:
+            self.executor.shutdown(wait=True, cancel_futures=exc_type is not None)

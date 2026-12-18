@@ -16,6 +16,7 @@ from ..utils import normalize_downloaded_value, parse_downloaded_value, sanitize
 from .matching import build_query, build_query_candidates, pick_best_candidate
 from .metadata import tag_downloaded_file, find_downloaded_audio_file
 from ..persistence import atomic_write_rows
+from ..events import emit
 from .runtime import (
     build_js_runtimes,
     detect_cookie_browser_candidates,
@@ -187,7 +188,9 @@ def download_tracks(rows: List[Dict[str, str]], options: DownloadOptions) -> Non
     pending = sum(bool(build_query(row)) and not parse_downloaded_value(row.get(DOWNLOAD_STATUS_FIELD, "")) for row in rows)
     invalid = len(rows) - skipped_already_downloaded - pending
     match_failures = download_failures = 0
+    limited = False
     reported_hints: set[str] = set()
+    emit("download_started", total=len(rows), pending=pending, already_downloaded=skipped_already_downloaded)
     print_info(f"Playlist: {options.playlist_name} | total={len(rows)}, already_downloaded={skipped_already_downloaded}, pending={pending}")
     if invalid:
         print_warning(f"{invalid} row(s) ignored: missing track title.")
@@ -199,6 +202,7 @@ def download_tracks(rows: List[Dict[str, str]], options: DownloadOptions) -> Non
         # Dry runs limit previews because no downloads are performed.
         completed = processed if options.dry_run else downloaded
         if options.limit is not None and completed >= options.limit:
+            limited = processed < pending
             print_info(f"Session limit reached: {options.limit}.")
             break
         if not build_query(row):
@@ -213,7 +217,8 @@ def download_tracks(rows: List[Dict[str, str]], options: DownloadOptions) -> Non
         display_name = f"{track_name} - {artists}"
         processed += 1
         track_started = perf_counter()
-        print(f"[{processed}/{pending}] {display_name}", flush=True)
+        emit("track_started", track=display_name)
+        print_info(f"[{processed}/{pending}] {display_name}")
         last_error = ""
 
         if options.dry_run:
@@ -228,6 +233,7 @@ def download_tracks(rows: List[Dict[str, str]], options: DownloadOptions) -> Non
                 cookies_file=options.cookies_file,
             )
             run_ytdlp_command(preview_cmd, dry_run=True)
+            emit("track_finished", processed=processed, downloaded=0, failed=0, previews=processed)
             continue
 
         selected_entry = None
@@ -256,6 +262,7 @@ def download_tracks(rows: List[Dict[str, str]], options: DownloadOptions) -> Non
             print_error(f"{display_name}: no matching YouTube result ({summarize_error(last_error)}).")
             if last_error:
                 print_debug(f"Selection detail: {last_error}", enabled=options.verbose)
+            emit("track_finished", processed=processed, downloaded=downloaded, failed=errors)
             continue
 
         video_id = str(selected_entry.get("id") or "").strip()
@@ -273,6 +280,7 @@ def download_tracks(rows: List[Dict[str, str]], options: DownloadOptions) -> Non
             cookies_file=options.cookies_file,
         )
 
+        emit("phase", phase="downloading", track=display_name)
         run = run_with_auth_fallback(
             cmd,
             options.dry_run,
@@ -284,6 +292,7 @@ def download_tracks(rows: List[Dict[str, str]], options: DownloadOptions) -> Non
         if run.returncode == 0 and actual_path is not None and verified_audio_file(actual_path):
             row["download_path"] = str(actual_path.resolve())
             row["youtube_url"] = video_url
+            emit("phase", phase="tagging", track=display_name)
             metadata_result = tag_downloaded_file(output_template, options.audio_format, row)
             if metadata_result.message:
                 print_warning(metadata_result.message)
@@ -291,6 +300,7 @@ def download_tracks(rows: List[Dict[str, str]], options: DownloadOptions) -> Non
             save_rows(options.csv_path, rows)
             print_success(f"Downloaded in {perf_counter() - track_started:.1f}s | success={downloaded + 1}, failed={errors}")
             downloaded += 1
+            emit("track_finished", processed=processed, downloaded=downloaded, failed=errors)
             continue
 
         output = (run.stderr.strip() or run.stdout.strip())
@@ -312,11 +322,15 @@ def download_tracks(rows: List[Dict[str, str]], options: DownloadOptions) -> Non
                 reported_hints.add(hint)
             print_error(f"{display_name}: {summarize_error(output)}")
             print_debug(output, enabled=options.verbose)
+        emit("track_finished", processed=processed, downloaded=downloaded, failed=errors)
 
     if not options.dry_run:
         save_rows(options.csv_path, rows)
     elapsed = perf_counter() - started
-    print(f"\nSummary: processed={processed}, downloaded={downloaded}, failed={errors}, skipped_already_downloaded={skipped_already_downloaded}")
+    emit("download_finished", processed=processed, downloaded=downloaded, failed=errors,
+         pending=pending, remaining=pending - downloaded, already_downloaded=skipped_already_downloaded,
+         limited=limited, dry_run=options.dry_run, previews=processed if options.dry_run else 0, elapsed=elapsed)
+    print_info(f"Summary: processed={processed}, downloaded={downloaded}, failed={errors}, skipped_already_downloaded={skipped_already_downloaded}")
     print_info(f"Remaining={pending - downloaded} | no_match={match_failures}, download_errors={download_failures} | elapsed={elapsed:.1f}s" + (f" | previews={processed}" if options.dry_run else ""))
     if downloaded:
         print_info(f"Files: {target_download_dir}")

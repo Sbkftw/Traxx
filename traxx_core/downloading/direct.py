@@ -7,7 +7,8 @@ from urllib.parse import parse_qs, urlparse
 
 from .runtime import detect_cookie_browser_candidates, run_with_auth_fallback, stream_failure_hint
 from .workflow import build_download_command
-from ..cli import print_debug, summarize_error
+from ..cli import print_debug, summarize_error, print_success
+from ..events import emit
 
 
 def canonical_youtube_url(value: str) -> str:
@@ -33,6 +34,8 @@ def canonical_youtube_url(value: str) -> str:
 
 
 def download_direct(url: str, args: Namespace, convert_audio: bool) -> None:
+    emit("download_started", total=1, pending=1, already_downloaded=0)
+    emit("phase", phase="downloading", track="YouTube audio / conversion")
     target = Path(args.download_dir) / "youtube-direct"
     if not args.dry_run:
         target.mkdir(parents=True, exist_ok=True)
@@ -51,10 +54,15 @@ def download_direct(url: str, args: Namespace, convert_audio: bool) -> None:
         print_debug(output)
         hint = stream_failure_hint(output)
         summary = summarize_error(output)
+        emit("track_finished", processed=1, downloaded=0, failed=1)
+        emit("download_finished", processed=1, downloaded=0, failed=1)
         raise RuntimeError(f"{summary}\n{hint}" if hint else summary)
     if not args.dry_run:
         from .workflow import verified_audio_file
         paths = [Path(line.strip()) for line in run.stdout.splitlines() if line.strip()]
         if not any(path.resolve().parent == target.resolve() and verified_audio_file(path) for path in paths):
             raise RuntimeError("No non-empty audio file was produced in the direct-download folder.")
-        print(f"Download completed: {target}")
+        print_success(f"Download completed: {target}")
+    emit("track_finished", processed=1, downloaded=0 if args.dry_run else 1, failed=0, previews=1 if args.dry_run else 0)
+    emit("download_finished", processed=1, downloaded=0 if args.dry_run else 1, failed=0,
+         dry_run=args.dry_run, previews=1 if args.dry_run else 0)

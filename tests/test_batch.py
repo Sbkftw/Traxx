@@ -46,17 +46,24 @@ class BatchTests(unittest.TestCase):
             jobs = batch.discover_playlists(self.root)
         self.assertEqual([job.playlist_id for job in jobs], self.ids)
 
-    def test_windows_launch_uses_argv_and_new_console_without_shell(self):
+    def test_windows_worker_is_hidden_and_streams_events_without_shell(self):
+        from traxx_core.events import EVENT_PREFIX
         job = batch.PlaylistJob(self.paths[0], self.ids[0], 'Playlist & name')
-        # Patch the OS check without changing pathlib's platform implementation.
-        with patch.object(batch, 'os', SimpleNamespace(name='nt')), patch.object(batch.subprocess, 'CREATE_NEW_CONSOLE', 16, create=True), patch.object(batch.subprocess, 'Popen') as launch:
-            batch.launch_worker(job, self.args)
+        events = []
+        with patch.object(batch, 'os', SimpleNamespace(name='nt', environ={})), patch.object(batch, 'WindowsJob'), patch.object(batch.subprocess, 'CREATE_NO_WINDOW', 16, create=True), patch.object(batch.subprocess, 'Popen') as launch:
+            process = launch.return_value
+            process.stdout = io.StringIO(EVENT_PREFIX + '{"type":"download_finished","downloaded":1}\n')
+            process.wait.return_value = process.poll.return_value = 0
+            with batch.WorkerPool(1) as pool:
+                pool.submit(job, self.args, events.append)
+                self.assertEqual(pool.wait(), [0])
         command = launch.call_args.args[0]
         self.assertIn(str(job.csv_path), command)
         self.assertIn('--worker', command)
         self.assertNotIn('--playlist-url', command)
         self.assertEqual(launch.call_args.kwargs['creationflags'], 16)
         self.assertNotIn('shell', launch.call_args.kwargs)
+        self.assertEqual([event['type'] for event in events], ['download_finished', 'worker_finished'])
 
     def run_batch(self, fail_first=False):
         jobs = batch.discover_playlists(self.root)
@@ -67,7 +74,8 @@ class BatchTests(unittest.TestCase):
                 raise RuntimeError('Temporary Spotify failure')
             index = self.ids.index(playlist_id)
             return [{'track_id': f'old-{index}', 'track_name': 'Old', 'artists': 'Artist'}, {'track_id': f'new-{index}', 'track_name': 'New', 'artists': 'Artist'}]
-        with patch.object(app, 'discover_playlists', return_value=jobs), patch.object(app, 'load_spotify_credentials', return_value=creds), patch.object(app, 'get_user_access_token', return_value=session) as auth, patch.object(app, 'run_diagnostics', return_value='Renamed playlist'), patch.object(app, 'fetch_all_tracks', side_effect=fetch), patch.object(app, 'launch_worker') as launch, patch.object(app, 'file_lock', wraps=app.file_lock), redirect_stdout(io.StringIO()):
+        with patch.object(app, 'discover_playlists', return_value=jobs), patch.object(app, 'load_spotify_credentials', return_value=creds), patch.object(app, 'get_user_access_token', return_value=session) as auth, patch.object(app, 'run_diagnostics', return_value='Renamed playlist'), patch.object(app, 'fetch_all_tracks', side_effect=fetch), patch.object(app, 'WorkerPool') as pool_type, patch.object(app, 'file_lock', wraps=app.file_lock), redirect_stdout(io.StringIO()):
+            launch = pool_type.return_value.__enter__.return_value.submit
             # Keep the batch lock inside the test directory.
             with patch.object(app, 'Path', wraps=Path) as paths:
                 paths.side_effect = lambda value: self.root / '.all.lock' if value == 'output/.all.lock' else Path(value)
@@ -100,11 +108,8 @@ class BatchTests(unittest.TestCase):
         self.args.dry_run = True
         originals = [path.read_bytes() for path in self.paths]
         _, launch = self.run_batch()
-        self.assertEqual(launch.call_count, 2)
+        launch.assert_not_called()
         self.assertEqual([path.read_bytes() for path in self.paths], originals)
-        with patch.object(batch.subprocess, 'Popen') as spawn, redirect_stdout(io.StringIO()):
-            batch.launch_worker(batch.PlaylistJob(self.paths[0], self.ids[0], 'Playlist'), self.args)
-        spawn.assert_not_called()
 
     def test_custom_csv_merge_keeps_its_identity(self):
         result = csv_store.merge_tracks_with_existing_csv([{'track_id': 'new'}], 'Renamed', self.ids[0], csv_path=self.paths[0])
@@ -129,11 +134,14 @@ class BatchTests(unittest.TestCase):
             app.main()
         run_all.assert_called_once()
 
-    def test_worker_keeps_window_open_after_failure(self):
-        with patch.object(sys, 'argv', ['traxx', '--csv', str(self.paths[0]), '--worker']), patch.object(app, 'load_dotenv'), patch.object(app, 'set_worker_title'), patch.object(app, 'execute', side_effect=RuntimeError('failed')), patch('builtins.input', return_value='') as pause, redirect_stdout(io.StringIO()) as output:
-            app.main()
-        pause.assert_called_once()
+    def test_worker_reports_failure_without_prompting(self):
+        with patch.object(sys, 'argv', ['traxx', '--csv', str(self.paths[0]), '--worker']), patch.object(app, 'load_dotenv'), patch.object(app, 'execute', side_effect=RuntimeError('failed')), patch('builtins.input') as pause, redirect_stdout(io.StringIO()) as output:
+            with self.assertRaises(SystemExit) as result:
+                app.main()
+        self.assertEqual(result.exception.code, 1)
+        pause.assert_not_called()
         self.assertIn('failed', output.getvalue())
+        self.assertIn('TRAXX_EVENT ', output.getvalue())
 
 
 if __name__ == '__main__':

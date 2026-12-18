@@ -24,10 +24,12 @@ README.md and verified by the unittest suite. Important changes:
   exclusion, playlist identities, matching and direct-download behavior.
 
 Last updated: 2026-03-17
-Batch workflow update: no arguments (or `--all`) synchronizes CSVs registered
-with `playlist_url`, authenticates once, and launches a Windows download console
-per playlist. Locks are scoped per CSV and download folder, allowing independent
-playlists to run concurrently. `playlist_name` provides readable console titles.
+Batch workflow update: no input (or `--all`) synchronizes registered CSVs and
+authenticates once. One Rich terminal dashboard receives structured events from
+hidden isolated workers, with `--jobs` limiting concurrency (default 3). The
+same event layer covers single playlists, CSVs and direct YouTube audio. Plain
+logs are used for redirected output, dry runs or `--no-progress`; detailed logs
+live under `.traxx/logs/`. CSV/download locks and boolean history are preserved.
 
 Source basis: repository snapshot in `c:\workspace\traxx`
 

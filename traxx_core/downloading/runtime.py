@@ -128,7 +128,7 @@ def render_command_for_output(cmd: List[str]) -> str:
 
 def run_ytdlp_command(cmd: List[str], dry_run: bool) -> subprocess.CompletedProcess[str]:
     if dry_run:
-        print("      " + render_command_for_output(cmd))
+        print_info("Preview: " + render_command_for_output(cmd))
         return subprocess.CompletedProcess(cmd, 0, "", "")
     ytdlp_argv = extract_ytdlp_argv(cmd)
     if getattr(sys, "frozen", False) and ytdlp_argv is not None:
