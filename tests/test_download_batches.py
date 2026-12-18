@@ -21,13 +21,21 @@ class BatchDownloadTests(unittest.TestCase):
         root = Path(self.temp.name)
         self.options = w.DownloadOptions(root / 'tracks.csv', str(root / 'downloads'), 'Playlist', 'mp3', False, 2, False, '', '')
         self.rows = [dict(track_name=f'Track {i}', artists='Artist', downloaded='yes' if i == 0 else 'no') for i in range(6)]
+        existing = root / 'downloads' / 'Playlist' / 'Track 0 - Artist.mp3'
+        existing.parent.mkdir(parents=True)
+        existing.write_bytes(b'audio')
         for name, value in [('detect_cookie_browser_candidates', []), ('build_js_runtimes', []), ('tag_downloaded_file', MetadataResult(True))]:
             mock = patch.object(w, name, return_value=value)
             mock.start()
             self.addCleanup(mock.stop)
         self.selection = patch.object(w, 'pick_best_candidate', return_value=({'id': 'video', 'title': 'Title'}, 'match')).start()
         self.addCleanup(patch.stopall)
-        self.download = patch.object(w, 'run_with_auth_fallback', return_value=subprocess.CompletedProcess([], 0, '', '')).start()
+        self.download = patch.object(w, 'run_with_auth_fallback', side_effect=self.successful_download).start()
+
+    def successful_download(self, command, *args):
+        path = Path(command[command.index('-o') + 1].replace('%(ext)s', 'mp3'))
+        path.write_bytes(b'audio')
+        return subprocess.CompletedProcess(command, 0, '', '')
 
     def run_batch(self, rows=None, **options):
         with redirect_stdout(io.StringIO()):
@@ -47,7 +55,8 @@ class BatchDownloadTests(unittest.TestCase):
         self.assertEqual(self.download.call_count, 4)
 
     def test_failed_download_does_not_use_quota(self):
-        self.download.side_effect = [subprocess.CompletedProcess([], 1, '', 'download failed'), subprocess.CompletedProcess([], 0, '', ''), subprocess.CompletedProcess([], 0, '', '')]
+        attempts = iter([False, True, True])
+        self.download.side_effect = lambda command, *args: self.successful_download(command) if next(attempts) else subprocess.CompletedProcess(command, 1, '', 'download failed')
         self.run_batch()
         self.assertEqual(self.download.call_count, 3)
         self.assertEqual([r['downloaded'] for r in self.saved_rows()], ['yes', 'no', 'yes', 'yes', 'no', 'no'])

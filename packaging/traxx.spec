@@ -6,7 +6,7 @@ from PyInstaller.utils.hooks import collect_submodules
 # PyInstaller does not guarantee __file__ inside spec execution.
 # Use the current working directory, which our build script sets to repo root.
 project_root = Path.cwd()
-hiddenimports = collect_submodules("yt_dlp")
+hiddenimports = collect_submodules("yt_dlp") + collect_submodules("yt_dlp_ejs")
 
 datas = []
 for relative_path in ("README.md", ".env.example", "traxx-hero.svg"):

@@ -8,10 +8,16 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from contextlib import ExitStack
+from .persistence import file_lock
+from .downloading.direct import canonical_youtube_url, download_direct
+from .downloading.workflow import reconcile_rows
+from .batch import discover_playlists, launch_worker, set_worker_title
 
 from .cli import print_banner, print_error, print_info, print_section, print_success, print_warning
+from .cli import set_verbose, print_debug
 from .constants import DEFAULT_DOWNLOAD_DIR, DEFAULT_SCOPE
-from .csv_store import merge_tracks_with_existing_csv, rows_to_string_rows, write_csv
+from .csv_store import merge_tracks_with_existing_csv, rows_to_string_rows, write_csv, find_registered_playlist_csv
 from .downloader import (
     DownloadOptions,
     download_tracks,
@@ -22,7 +28,7 @@ from .downloader import (
     save_rows,
 )
 from .spotify import extract_playlist_id, fetch_all_tracks, get_user_access_token, run_diagnostics
-from .utils import load_dotenv
+from .utils import load_dotenv, sanitize_filename, parse_downloaded_value
 
 
 @dataclass(frozen=True)
@@ -57,6 +63,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("playlist", nargs="?", help="Spotify playlist URL or ID. Overrides SPOTIFY_PLAYLIST_URL when provided.")
     parser.add_argument("--playlist-url", dest="playlist_url", default="", help="Spotify playlist URL or ID. Overrides SPOTIFY_PLAYLIST_URL when provided.")
     parser.add_argument("--no-download", action="store_true", help="Generate/merge CSV only.")
+    parser.add_argument("--all", action="store_true", help="Sync all output CSVs with a playlist_url, then open a download console per playlist. Default with no arguments.")
+    parser.add_argument("-v", "--verbose", action="store_true", help="Show technical diagnostics and full yt-dlp errors.")
+    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--youtube-url", help="Download one YouTube video into downloads/youtube-direct without Spotify.")
+    parser.add_argument("--reconcile", action="store_true", help="Explicitly verify downloaded files and reset missing/empty ones to downloaded=no before resuming.")
     parser.add_argument("--csv", type=Path, help="Download directly from an existing CSV without contacting Spotify. Updates this CSV; uses its filename as the download subfolder.")
     parser.add_argument("--download-dir", default=DEFAULT_DOWNLOAD_DIR, help="Download target folder (default: downloads).")
     parser.add_argument("--audio-format", default="mp3", help="Target audio format when ffmpeg is available (default: mp3).")
@@ -65,6 +76,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cookies-from-browser", default=os.getenv("YTDLP_COOKIES_FROM_BROWSER", ""), help="Browser cookies source: edge/chrome/firefox.")
     parser.add_argument("--cookies", default=os.getenv("YTDLP_COOKIES_FILE", ""), help="Path to Netscape cookies file.")
     args = parser.parse_args()
+    args.all = args.all or len(sys.argv) == 1
+    if args.all and (args.csv or args.playlist or args.playlist_url or args.youtube_url or args.worker):
+        parser.error("--all cannot be combined with a single playlist, --csv or --youtube-url.")
+    if args.worker and args.csv is None:
+        parser.error("--worker requires --csv.")
+    if args.youtube_url:
+        if args.csv or args.playlist or args.playlist_url or args.no_download or args.reconcile:
+            parser.error("--youtube-url cannot be combined with Spotify/CSV inputs or --reconcile.")
+        try:
+            args.youtube_url = canonical_youtube_url(args.youtube_url)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.limit is not None and args.limit <= 0:
         parser.error("--limit must be a positive integer.")
     if args.csv is not None:
@@ -76,15 +99,16 @@ def parse_args() -> argparse.Namespace:
 
 
 def run_download_stage(rows: list[dict[str, object]], csv_path: str, playlist_name: str, args: argparse.Namespace) -> None:
-    ensure_ytdlp_installed()
-    preflight_ytdlp_runtime_check()
     convert_audio = has_ffmpeg()
-    if not convert_audio:
-        print_warning("ffmpeg/ffprobe not found. Audio will be downloaded without conversion.")
-
     row_dicts = rows_to_string_rows(rows)
     if ensure_download_status_field(row_dicts) and not args.dry_run:
         save_rows(Path(csv_path), row_dicts)
+    has_pending = any(row.get("track_name", "").strip() and not parse_downloaded_value(row.get("downloaded")) for row in row_dicts)
+    if has_pending or args.reconcile:
+        ensure_ytdlp_installed()
+        preflight_ytdlp_runtime_check()
+        if not convert_audio:
+            print_warning("ffmpeg/ffprobe not found. Audio will be downloaded without conversion.")
 
     options = DownloadOptions(
         csv_path=Path(csv_path),
@@ -96,7 +120,10 @@ def run_download_stage(rows: list[dict[str, object]], csv_path: str, playlist_na
         dry_run=args.dry_run,
         cookies_from_browser=args.cookies_from_browser.strip(),
         cookies_file=args.cookies.strip(),
+        verbose=args.verbose,
     )
+    if args.reconcile:
+        reconcile_rows(row_dicts, options)
     download_tracks(rows=row_dicts, options=options)
 
 
@@ -115,14 +142,132 @@ def download_from_csv(csv_path: Path, args: argparse.Namespace) -> None:
         print_info("CSV contains no tracks to download.")
         return
     print_section("Download Stage")
-    print_info(f"Using CSV: {csv_path} ({len(rows)} track(s)).")
+    print_debug(f"Using CSV: {csv_path} ({len(rows)} track(s)).")
     run_download_stage(rows, str(csv_path), csv_path.stem, args)
 
 
 def main() -> None:
-    print_banner()
+    if len(sys.argv) == 1 or "--all" in sys.argv[1:]:
+        # A PATH launch may start outside the portable application's directory.
+        home = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1]
+        if not Path("output").is_dir() and (home / "output").is_dir():
+            os.chdir(home)
     load_dotenv()
     args = parse_args()
+    set_verbose(args.verbose)
+    print_banner()
+    if args.worker:
+        set_worker_title(args.csv)
+        try:
+            execute(args)
+        except Exception as exc:
+            print_error(str(exc))
+        finally:
+            try:
+                input("\nFinished. Press Enter to close this playlist window.")
+            except EOFError:
+                pass
+        return
+    try:
+        execute(args)
+    except Exception as exc:
+        print_error(str(exc))
+        raise SystemExit(1) from None
+
+
+def execute(args: argparse.Namespace) -> None:
+    if args.all:
+        run_all(args)
+        return
+    if not (args.csv or args.youtube_url or args.playlist_url or args.playlist or os.getenv("SPOTIFY_PLAYLIST_URL", "").strip()):
+        args.playlist = input("\nSpotify playlist URL or ID: ").strip()
+        if not args.playlist:
+            raise ValueError("No playlist URL or ID provided.")
+    with ExitStack() as locks:
+        if not args.dry_run:
+            playlist_input = args.playlist_url or args.playlist or os.getenv("SPOTIFY_PLAYLIST_URL", "")
+            registered = find_registered_playlist_csv(extract_playlist_id(playlist_input)) if not (args.csv or args.youtube_url) else None
+            identity = extract_playlist_id(playlist_input)
+            if args.csv:
+                with args.csv.open(encoding="utf-8-sig", newline="") as stream:
+                    metadata = next(csv.DictReader(stream), {})
+                identity = metadata.get("playlist_id") or extract_playlist_id(metadata.get("playlist_url") or "")
+            if not args.youtube_url and identity:
+                parent = args.csv.resolve().parent if args.csv else Path("output").resolve()
+                locks.enter_context(file_lock(parent / f".playlist-{sanitize_filename(identity)}.lock"))
+            folder = args.csv.stem if args.csv else ("youtube-direct" if args.youtube_url else (registered.stem if registered else f"spotify-{extract_playlist_id(playlist_input)}"))
+            locks.enter_context(file_lock(Path(args.download_dir).resolve() / sanitize_filename(folder) / ".traxx.lock"))
+            resource = args.csv.resolve() if args.csv else (registered.resolve() if registered else Path("output").resolve() / f"{sanitize_filename(folder)}.csv")
+            if not args.youtube_url:
+                locks.enter_context(file_lock(Path(str(resource) + ".lock")))
+        run(args)
+
+
+def register_playlist(rows: list[dict[str, object]], playlist_id: str, name: str) -> None:
+    for row in rows:
+        row["playlist_id"] = playlist_id
+        row["playlist_url"] = f"https://open.spotify.com/playlist/{playlist_id}"
+        row["playlist_name"] = name
+
+
+def sync_playlist(tracks, name: str, playlist_id: str, args: argparse.Namespace, csv_path: Path | None = None):
+    # Allocate readable names under one short lock to avoid concurrent homonyms
+    # selecting the same unused filename. Download workers remain independent.
+    with ExitStack() as locks:
+        if not args.dry_run:
+            locks.enter_context(file_lock(Path("output/.catalog.lock")))
+        result = merge_tracks_with_existing_csv(tracks, name, playlist_id, csv_path=csv_path)
+        register_playlist(result.rows, playlist_id, name)
+        if not args.dry_run:
+            write_csv(result.rows, result.output_path)
+        return result
+
+
+def run_all(args: argparse.Namespace) -> None:
+    jobs = discover_playlists(Path("output"))
+    if not jobs:
+        print_info("No registered playlists in output/. Sync a playlist once with --playlist-url to register it.")
+        return
+    if os.name != "nt" and not args.no_download and not args.dry_run:
+        raise RuntimeError("Separate playlist consoles currently require Windows.")
+    with ExitStack() as batch_locks:
+        if not args.dry_run:
+            batch_locks.enter_context(file_lock(Path("output/.all.lock")))
+        credentials = load_spotify_credentials()
+        session = get_user_access_token(credentials.client_id, credentials.client_secret, credentials.redirect_uri, credentials.scope)
+        launched = synced = failed = total_new = total_pending = 0
+        for job in jobs:
+            try:
+                with ExitStack() as locks:
+                    if not args.dry_run:
+                        locks.enter_context(file_lock(job.csv_path.parent / f".playlist-{sanitize_filename(job.playlist_id)}.lock"))
+                        locks.enter_context(file_lock(Path(str(job.csv_path) + ".lock")))
+                    name = run_diagnostics(job.playlist_id, session.access_token, credentials.scope, session.granted_scope)
+                    tracks = fetch_all_tracks(job.playlist_id, session.access_token)
+                    result = sync_playlist(tracks, name, job.playlist_id, args, csv_path=job.csv_path)
+                    pending = sum(bool(row.get("track_name")) and not parse_downloaded_value(row.get("downloaded")) for row in result.rows)
+                    total_new += result.added_count
+                    total_pending += pending
+                    print_success(f"{name}: new={result.added_count}, pending={pending}, total={len(result.rows)}")
+                    synced += 1
+                if not args.no_download:
+                    launch_worker(job, args)
+                    launched += 1
+            except Exception as exc:
+                failed += 1
+                print_error(f"{job.name}: {exc}")
+        print_info(f"Batch summary: synced={synced}/{len(jobs)}, new={total_new}, pending={total_pending}, consoles={launched}, failed={failed}. Download results appear in each playlist window.")
+
+
+def run(args: argparse.Namespace) -> None:
+    if args.youtube_url:
+        ensure_ytdlp_installed()
+        preflight_ytdlp_runtime_check()
+        convert_audio = has_ffmpeg()
+        if not convert_audio:
+            print_warning("ffmpeg/ffprobe not found. Downloading the original audio format.")
+        download_direct(args.youtube_url, args, convert_audio)
+        return
     if args.csv is not None:
         download_from_csv(args.csv, args)
         return
@@ -150,8 +295,7 @@ def main() -> None:
     )
     tracks = fetch_all_tracks(playlist_id, session.access_token)
 
-    merge_result = merge_tracks_with_existing_csv(tracks, playlist_name)
-    write_csv(merge_result.rows, merge_result.output_path)
+    merge_result = sync_playlist(tracks, playlist_name, playlist_id, args)
     print_section("Playlist Sync")
     print_success(
         f"Playlist '{playlist_name}' updated: {merge_result.added_count} new track(s), "
@@ -163,8 +307,8 @@ def main() -> None:
         return
 
     print_section("Download Stage")
-    print_info("Starting download workflow.")
-    run_download_stage(merge_result.rows, merge_result.output_path, playlist_name, args)
+    print_debug("Starting download workflow.")
+    run_download_stage(merge_result.rows, merge_result.output_path, Path(merge_result.output_path).stem, args)
 
 
 if __name__ == "__main__":

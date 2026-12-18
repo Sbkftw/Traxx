@@ -52,6 +52,8 @@ def load_dotenv(path: str = ".env", override: bool = True) -> None:
 def sanitize_filename(value: str) -> str:
     """Return a filesystem-safe filename stem."""
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1F]', "_", value).strip(" .")
+    if cleaned.split(".")[0].upper() in {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}:
+        cleaned = "_" + cleaned
     return cleaned or "playlist"
 
 

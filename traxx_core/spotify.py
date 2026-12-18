@@ -14,7 +14,7 @@ from typing import Dict, List, Optional, Tuple
 
 import requests
 
-from .cli import print_info, print_section
+from .cli import print_info, print_section, print_debug, is_verbose
 from .constants import (
     AUTHORIZE_URL,
     LOCAL_CALLBACK_WAIT_SECONDS,
@@ -110,11 +110,12 @@ def try_get_code_via_local_callback(
     try:
         print_section("Spotify Authorization")
         print_info("Opening the browser for Spotify authorization.")
-        print(auth_url)
+        print_debug(auth_url)
         try:
-            webbrowser.open(auth_url)
+            if not webbrowser.open(auth_url):
+                print_info(f"Open this authorization URL manually: {auth_url}")
         except Exception:
-            pass
+            print_info(f"Open this authorization URL manually: {auth_url}")
         if not done.wait(timeout_seconds):
             return None
     finally:
@@ -241,16 +242,16 @@ def check_playlist_access(playlist_id: str, token: str) -> Dict[str, object]:
 
 
 def run_diagnostics(playlist_id: str, token: str, requested_scope: str, granted_scope: str) -> str:
-    print_section("Spotify Diagnostics")
-    print(f"Requested scopes: {requested_scope}")
-    print(f"Granted scopes: {granted_scope or '<not returned by Spotify>'}")
-    user = get_current_user(token)
-    print(f"Authenticated account: {user.get('display_name') or '<unnamed>'} ({user.get('id', '<unknown>')})")
+    if is_verbose():
+        print_debug(f"Requested scopes: {requested_scope}")
+        print_debug(f"Granted scopes: {granted_scope or '<not returned by Spotify>'}")
+        user = get_current_user(token)
+        print_debug(f"Authenticated account: {user.get('display_name') or '<unnamed>'} ({user.get('id', '<unknown>')})")
     playlist = check_playlist_access(playlist_id, token)
     playlist_name = str(playlist.get("name") or "<unnamed>")
     owner = (playlist.get("owner") or {}).get("id", "<unknown>")
-    print(f"Accessible playlist: {playlist_name}")
-    print(f"Owner: {owner} | Public: {playlist.get('public')} | Collaborative: {playlist.get('collaborative')}")
+    print_debug(f"Accessible playlist: {playlist_name}")
+    print_debug(f"Owner: {owner} | Public: {playlist.get('public')} | Collaborative: {playlist.get('collaborative')}")
     return playlist_name
 
 

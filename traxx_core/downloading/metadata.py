@@ -21,6 +21,7 @@ class MetadataResult:
 def find_downloaded_audio_file(output_template: str, audio_format: str) -> Optional[Path]:
     """Resolve the concrete file created from a yt-dlp output template."""
 
+    output_template = output_template.replace("%%", "%")
     if "%(ext)s" not in output_template:
         path = Path(output_template)
         return path if path.exists() else None

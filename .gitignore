@@ -3,6 +3,8 @@
 # Generated runtime data
 downloads/
 output/
+.traxx/
+backups/
 
 # Local experiments / manual packaging tests
 testingEnv/
@@ -11,6 +13,9 @@ testingEnv/
 __pycache__/
 *.pyc
 *.egg-info/
+.traxx.lock
+*.csv.lock
+output/spotify.lock
 
 # Packaging artifacts
 build/

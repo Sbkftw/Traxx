@@ -55,6 +55,51 @@ traxx --playlist-url "https://open.spotify.com/playlist/..."
 traxx --dry-run --limit 3
 ```
 
+### Daily DJ workflow: all your playlists
+
+Normal logs show playlist totals, pending tracks, progress, successes/failures,
+remaining tracks and elapsed time. Already-downloaded tracks are counted once,
+without a message per skipped track. Match scores, Spotify diagnostics and full
+yt-dlp error output are available with `--verbose` (or `-v`), including inside
+the individual playlist consoles:
+
+```powershell
+traxx --all --verbose
+traxx --csv "output/Deep House.csv" --verbose
+```
+
+Run `traxx` without arguments (or `traxx --all`). Traxx scans the CSVs directly
+inside `output/` for a `playlist_url` column containing a Spotify playlist URL.
+It authenticates once, synchronizes each registered CSV, and opens a separate
+Windows console for each playlist's pending downloads. The main console reports
+sync/launch results; each playlist console reports its own download results and
+stays open until you press Enter. One playlist's failure does not stop the rest.
+
+Files stay under `downloads/<CSV stem>/`. Copy them into your DJ collection,
+then empty the download folders whenever you want: `downloaded=yes` remains the
+history and prevents repeat downloads. Pending failures are retried as usual.
+
+```powershell
+traxx                         # All registered playlists, one console each
+traxx --all --limit 20         # Up to 20 successful downloads per playlist
+traxx --all --no-download      # Synchronize CSVs only
+traxx --all --dry-run          # Preview after querying Spotify; no writes/windows
+```
+
+Single-playlist runs using `--playlist-url` automatically save `playlist_url`
+and `playlist_name` in the CSV for later batch runs. CSVs without a playlist URL
+are skipped, as are subfolders such as `output/backups/`. `spotify_url` links to
+individual tracks are not playlist registrations. Explicit `--csv` remains an
+offline download mode and does not synchronize Spotify.
+
+Batch consoles run independently with locks per CSV/download folder. A playlist
+already being processed is reported as busy. Do not use `--reconcile` in the
+daily workflow after moving audio to your DJ collection.
+
+Paths normally use the current directory. For a no-argument/`--all` launch from
+elsewhere, Traxx falls back to the application's directory if it contains
+`output/`. This batch console workflow requires Windows.
+
 ### Download in batches
 
 ```powershell
@@ -71,6 +116,78 @@ With `--dry-run`, it limits previews instead of successful downloads.
 
 These changes apply to the Python source; rebuild `traxx.exe` to use them in
 the packaged application.
+
+### Direct YouTube audio
+
+For YouTube extraction, the project installs `yt-dlp[default]`, including its
+matching EJS solver scripts. Keep Node >=22 or Deno >=2.3 available. Traxx uses
+yt-dlp's default client selection and keeps JavaScript solving enabled, including
+on retries. If a cookie session returns no playable streams, it retries once
+without cookies. It does not force the Android client.
+
+If YouTube reports "Only images are available" or "Requested format is not
+available", update the source environment and rebuild the packaged executable:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -U "yt-dlp[default]"
+.\packaging\windows\build_windows.ps1
+```
+
+Updating pip dependencies alone does not update an existing `traxx.exe`.
+See the [official EJS setup guide](https://github.com/yt-dlp/yt-dlp/wiki/EJS).
+
+```powershell
+traxx --youtube-url "https://www.youtube.com/watch?v=VIDEO_ID"
+traxx --youtube-url "https://youtu.be/VIDEO_ID" --dry-run
+```
+
+This mode needs no Spotify credentials or CSV. It downloads one video's audio
+into `downloads/youtube-direct/` (or `<--download-dir>/youtube-direct/`). Video
+IDs in filenames separate videos with the same title. Playlist-only URLs are
+rejected; a video's playlist context is ignored. With FFmpeg/FFprobe installed,
+`--audio-format` selects conversion; otherwise the original audio format is kept.
+
+### Reliable progress and playlist identity
+
+Spotify snapshots use readable names such as `output/Deep House.csv`, with audio
+in `downloads/Deep House/`. Playlist identity is stored inside the CSV through
+the metadata columns `playlist_url`, `playlist_id` and `playlist_name` (repeated
+on each track row to keep standard CSV compatibility). Synchronization finds
+the CSV by this metadata, so renaming the file or playlist preserves history.
+Existing filenames are retained on later syncs. If two playlists have the same
+name, the second gets an ID suffix to avoid mixing their states. Previous
+`spotify-<playlist_id>.csv` files are still supported during migration.
+
+CSV updates use atomic replacement. Concurrent writers sharing a download folder
+or CSV are rejected with an actionable error. Separate playlists can run together.
+Locks for output CSVs live in `.traxx/locks/`, keeping `output/` free of lock
+files. OS locks are released when the process exits, including after a crash.
+Archived CSVs and migration backups live outside output, in `backups/`.
+
+Spotify-sourced audio filenames use `Title - Artists.mp3`, without Spotify IDs
+or hashes. Name collisions receive a numeric suffix such as `(2)`; existing
+files are not overwritten. Spotify identity remains in the CSV. Successful rows record
+`download_path` (an absolute path) and `youtube_url`. The CSV `downloaded` value
+is the download history: `yes` rows stay skipped even if files are moved or the
+downloads folder is emptied. Local files are checked only when explicitly using
+`--reconcile`, which resets missing or empty files to `downloaded=no`:
+
+```powershell
+traxx --csv "output/Old Name.csv" --reconcile --limit 3
+```
+
+This command also resumes downloads. It never deletes audio. Do not use
+`--reconcile` after intentionally emptying the downloads folder if you want to
+keep the download history. If reconciling a library moved to another machine,
+update absolute `download_path` values accordingly.
+Dry runs preserve CSVs and do not create download directories.
+
+Matching accepts artist evidence from titles and metadata regardless of the
+channel name. Label uploads with an exact title (ignoring presentation words
+such as “official audio”) can also match without artist attribution when the
+duration differs by at most three seconds. Live, cover, remix, instrumental,
+karaoke, acoustic, sped/slowed and nightcore variants must agree with the
+requested version. Unicode titles are retained during matching.
 
 ### Download from an existing CSV
 

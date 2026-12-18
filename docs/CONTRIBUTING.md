@@ -53,6 +53,7 @@ python -m pip install -r requirements.txt
 At minimum, run:
 
 ```bash
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
 .\.venv\Scripts\python.exe -m py_compile traxx_core\app.py traxx_core\constants.py traxx_core\csv_store.py traxx_core\downloader.py traxx_core\spotify.py traxx_core\utils.py traxx_core\__init__.py traxx.py
 ```
 

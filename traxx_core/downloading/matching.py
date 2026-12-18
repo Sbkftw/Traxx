@@ -12,9 +12,6 @@ from typing import Dict, List, Optional, Tuple
 from ..constants import YTSEARCH_MAX_RESULTS
 from .runtime import (
     build_js_runtimes,
-    is_js_challenge_error,
-    remove_cookies_args,
-    remove_js_runtimes_args,
     run_with_auth_fallback,
 )
 
@@ -31,7 +28,7 @@ def normalize_text(value: str) -> str:
     lowered = value.lower().strip()
     normalized = unicodedata.normalize("NFKD", lowered)
     without_accents = "".join(c for c in normalized if not unicodedata.combining(c))
-    cleaned = re.sub(r"[^a-z0-9]+", " ", without_accents)
+    cleaned = "".join(c if c.isalnum() else " " for c in without_accents)
     return " ".join(cleaned.split())
 
 
@@ -39,8 +36,8 @@ def tokenize(value: str) -> List[str]:
     text = normalize_text(value)
     if not text:
         return []
-    stop_words = {"the", "and", "feat", "featuring", "ft", "official", "audio", "video", "lyrics", "remix", "mix"}
-    return [w for w in text.split() if len(w) > 1 and w not in stop_words]
+    stop_words = {"the", "and", "feat", "featuring", "ft", "official", "audio", "video", "lyrics"}
+    return [w for w in text.split() if w not in stop_words]
 
 
 def parse_duration_seconds(row: Dict[str, str]) -> Optional[int]:
@@ -93,6 +90,19 @@ def score_candidate(row: Dict[str, str], entry: Dict[str, object]) -> Tuple[floa
     title_token_score = token_overlap_ratio(tokenize(track_name), tokenize(title))
     title_score = max(title_similarity, title_token_score)
     artist_score = token_overlap_ratio(tokenize(artists), tokenize(searchable_text))
+    # Channel ownership is not evidence against a match: labels publish artists.
+    # Require artist evidence in title/metadata, or an exact structured track plus
+    # close duration when a label publishes the title without artist attribution.
+    structured_title = normalize_text(str(entry.get("track") or ""))
+    label_title = bool(tokenize(track_name) and tokenize(track_name) == tokenize(title))
+    label_match = bool(track_norm and (structured_title == track_norm or label_title) and expected_duration
+                       and duration is not None and abs(duration - expected_duration) <= 3)
+    versions = {"live", "cover", "remix", "instrumental", "karaoke", "acoustic", "sped", "slowed", "nightcore", "extended", "radio", "edit"}
+    expected_versions = set(normalize_text(track_name).split()) & versions
+    candidate_versions = set(normalize_text(title + " " + str(entry.get("track") or "")).split()) & versions
+    version_pass = expected_versions == candidate_versions
+    if expected_versions and not label_match:
+        version_pass = version_pass and title_token_score >= 0.9
 
     duration_score = 0.0
     duration_pass = True
@@ -110,14 +120,14 @@ def score_candidate(row: Dict[str, str], entry: Dict[str, object]) -> Tuple[floa
     else:
         duration_score = 0.5
 
-    title_pass = title_score >= 0.6
-    artist_pass = artist_score >= 0.5 if artists.strip() else True
-    strict_match = title_pass and artist_pass and duration_pass
+    title_pass = bool(tokenize(track_name)) and (title_score >= 0.6 or label_match)
+    artist_pass = (artist_score >= 0.5 or label_match) if artists.strip() else True
+    strict_match = title_pass and artist_pass and duration_pass and version_pass
 
     final_score = (title_score * 0.55) + (artist_score * 0.30) + (duration_score * 0.15)
     reason = (
         f"title={title_score:.2f} artist={artist_score:.2f} duration={duration_note} "
-        f"(pass: title={title_pass}, artist={artist_pass}, duration={duration_pass})"
+        f"(pass: title={title_pass}, artist={artist_pass}, duration={duration_pass}, version={version_pass}, label={label_match})"
     )
     return final_score, strict_match, reason
 
@@ -187,44 +197,19 @@ def fetch_video_metadata(
         if extractor_args:
             cmd.extend(["--extractor-args", extractor_args])
         js_runtimes = build_js_runtimes()
-        if js_runtimes:
-            cmd.extend(["--js-runtimes", ",".join(js_runtimes)])
+        for runtime in js_runtimes:
+            cmd.extend(["--js-runtimes", runtime])
         if cookies_from_browser:
             cmd.extend(["--cookies-from-browser", cookies_from_browser])
         elif cookies_file:
             cmd.extend(["--cookies", cookies_file])
         return run_with_auth_fallback(cmd, dry_run, cookies_from_browser, cookies_file, cookie_browser_candidates)
 
-    run = run_metadata_with_extractor_args("youtube:player_client=web")
+    run = run_metadata_with_extractor_args(None)
     output = (run.stdout or "").strip()
     if run.returncode != 0:
         err = (run.stderr.strip() or output)
-        if is_js_challenge_error(err):
-            fallback_cmd = remove_cookies_args(
-                remove_js_runtimes_args(
-                    [
-                        sys.executable,
-                        "-m",
-                        "yt_dlp",
-                        video_url,
-                        "--dump-single-json",
-                        "--skip-download",
-                        "--no-playlist",
-                        "--no-warnings",
-                        "--extractor-args",
-                        "youtube:player_client=android",
-                    ]
-                )
-            )
-            run = run_with_auth_fallback(fallback_cmd, dry_run, cookies_from_browser, cookies_file, cookie_browser_candidates)
-            output = (run.stdout or "").strip()
-            err = (run.stderr.strip() or output)
-        if "Requested format is not available" in err:
-            run = run_metadata_with_extractor_args(None)
-            output = (run.stdout or "").strip()
-        if run.returncode != 0:
-            err = (run.stderr.strip() or output)
-            return None, err or "metadata-failed"
+        return None, err or "metadata-failed"
 
     if not output:
         return None, "metadata-empty"
@@ -265,8 +250,8 @@ def pick_best_candidate(
         if extractor_args:
             search_cmd.extend(["--extractor-args", extractor_args])
         js_runtimes = build_js_runtimes()
-        if js_runtimes:
-            search_cmd.extend(["--js-runtimes", ",".join(js_runtimes)])
+        for runtime in js_runtimes:
+            search_cmd.extend(["--js-runtimes", runtime])
         if cookies_from_browser:
             search_cmd.extend(["--cookies-from-browser", cookies_from_browser])
         elif cookies_file:

@@ -60,8 +60,11 @@ class CsvInputTests(unittest.TestCase):
         from subprocess import CompletedProcess
         from traxx_core.downloading import workflow
         from traxx_core.downloading.metadata import MetadataResult
+        audio = self.path.parent / 'audio.mp3'
+        audio.write_bytes(b'audio')
         with patch.object(sys, 'argv', ['traxx', '--csv', str(self.path), '--limit', '1']), patch.object(app, 'load_dotenv'), patch.object(app, 'ensure_ytdlp_installed'), patch.object(app, 'preflight_ytdlp_runtime_check'), patch.object(app, 'has_ffmpeg', return_value=False), patch.object(workflow, 'build_js_runtimes', return_value=[]), patch.object(workflow, 'pick_best_candidate', return_value=({'id': 'video', 'title': 'Title'}, 'match')), patch.object(workflow, 'run_with_auth_fallback', return_value=CompletedProcess([], 0, '', '')), patch.object(workflow, 'tag_downloaded_file', return_value=MetadataResult(True)), redirect_stdout(io.StringIO()):
-            app.main()
+            with patch.object(workflow, 'find_downloaded_audio_file', return_value=audio):
+                app.main()
         with self.path.open(encoding='utf-8-sig', newline='') as file:
             rows = list(csv.DictReader(file))
         self.assertEqual([row['downloaded'] for row in rows], ['yes', 'yes'])

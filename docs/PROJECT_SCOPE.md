@@ -1,6 +1,34 @@
 # Traxx Project Scope Memo
 
+## Maintenance update — December 2026
+
+The March snapshot below is historical. Current behavior is documented in
+README.md and verified by the unittest suite. Important changes:
+
+- CSV filenames are readable playlist names. Stable playlist IDs and URLs live
+  in the `playlist_id`, `playlist_url`, and `playlist_name` metadata columns;
+  identity lookup does not depend on filenames. Audio uses the CSV stem.
+- Output locks live in `.traxx/locks/`; backups are archived outside `output/`.
+- CSV writes are atomic, and CLI writers hold OS locks through read/modify/write.
+- Audio names use title and artists, with numeric suffixes for collisions and no
+  Spotify identifiers. Saved absolute `download_path` and
+  `youtube_url` columns provide provenance. The CSV boolean remains authoritative
+  even after audio is moved or deleted.
+- Only explicit `--reconcile` resets missing/empty files to pending before
+  resuming; dry runs preserve files.
+- Matching preserves Unicode, checks version labels and allows closely timed
+  exact-title uploads from label channels without artist attribution.
+- `--youtube-url` downloads a single video's audio into `youtube-direct`, without
+  Spotify authentication or CSV state.
+- Automated tests cover batch resumes, CSV input, persistence failures, process
+  exclusion, playlist identities, matching and direct-download behavior.
+
 Last updated: 2026-03-17
+Batch workflow update: no arguments (or `--all`) synchronizes CSVs registered
+with `playlist_url`, authenticates once, and launches a Windows download console
+per playlist. Locks are scoped per CSV and download folder, allowing independent
+playlists to run concurrently. `playlist_name` provides readable console titles.
+
 Source basis: repository snapshot in `c:\workspace\traxx`
 
 ## Purpose
